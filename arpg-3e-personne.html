@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>ARPG 3e personne – MVP</title>
+<meta name="claude:search" content="Action-RPG 3D à la troisième personne dans le navigateur, dans l’esprit de Diablo. On affronte un groupe de monstres à l’épée avec une vague tranchante et un dash. Clavier, souris et tactile.">
+<style>
+:root{color-scheme:dark}
+html,body{margin:0;height:100%;overflow:hidden;background:#12101a;color:#f0e9da;font:14px system-ui,sans-serif;touch-action:none;user-select:none}
+canvas{display:block}
+#hud{position:fixed;left:12px;top:calc(10px + env(safe-area-inset-top,0px));width:230px}
+.bar{height:13px;background:#000a;border:1px solid #766;margin-bottom:5px}.bar i{display:block;height:100%}
+#hp{background:#c2453d}#st{background:#d9a436}
+#info{white-space:pre-line;text-shadow:0 1px 3px #000}
+#msg{position:fixed;inset:32% 0 auto;text-align:center;font:600 28px Georgia,serif;pointer-events:none;white-space:pre-line}
+#touch{display:none}
+#joy{position:fixed;left:0;bottom:0;width:40%;height:60%}
+#btns{position:fixed;right:12px;bottom:calc(12px + env(safe-area-inset-bottom,0px));display:grid;grid-template-columns:70px 70px;gap:10px}
+button{height:70px;border-radius:50%;border:2px solid #d9a436;background:#000a;color:inherit;font:inherit;touch-action:none}
+</style>
+</head>
+<body>
+<div id="hud"><div class="bar"><i id="hp"></i></div><div class="bar"><i id="st"></i></div>
+<select id="diff"><option value="0">Facile</option><option value="1">Normal</option><option value="2">Difficile</option><option value="3">Vétéran</option></select>
+<div id="info"></div></div>
+<div id="msg"></div>
+<div id="touch"><div id="joy"></div><div id="btns">
+<button data-a="power">Tranché</button><button data-a="dash">Dash</button><button data-a="restart">Rejouer</button><button data-a="attack">Attaque</button></div></div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script>
+"use strict";
+/* ===== config.js ===== */
+const W = 26, H = 22, CAP = 6;
+const CFG = { speed: 5.5, dash: 17, dashTime: .18, dashCd: 1.2, atkCd: .4, atkRange: 2.4, powerCost: 35 };
+const TYPES = {                 // hp, vitesse, dégâts, portée, cooldown, préparation, taille, couleur
+  melee:  [60, 3.2, 9, 1.7, 1.3, .5, 1, 0xc0453c],
+  ranged: [42, 2.8, 8, 10, 2.1, .65, .95, 0x8a5ad0],
+  fast:   [34, 5, 6, 1.5, .9, .3, .75, 0xe0b23a],
+  tank:   [150, 2, 17, 2, 2.2, .85, 1.35, 0x5f8a68],
+  boss:   [320, 2.5, 22, 3, 2, .95, 1.8, 0x8a1f35]
+};
+const DIFF = [                  // [multiplicateur, composition]
+  [.75, "melee melee ranged"],
+  [1,   "melee ranged fast melee"],
+  [1.1, "melee ranged fast tank melee"],
+  [1.25,"boss melee ranged ranged fast tank"]
+];
+const load = () => { try { return JSON.parse(localStorage.getItem("arpg3d")) || {}; } catch { return {}; } };
+const save = { diff: 1, wins: 0, seed: Date.now() % 1e9, ...load() };
+const persist = () => { try { localStorage.setItem("arpg3d", JSON.stringify(save)); } catch {} };
+persist();
+const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+const flat = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+
+/* ===== Rendu ===== */
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+document.body.prepend(renderer.domElement);
+const camera = new THREE.PerspectiveCamera(65, 1, .1, 100);
+const resize = () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); };
+addEventListener("resize", resize); resize();
+let scene, grid, walls, player, enemies, effects, squad, over;
+const box = (w, h, d, c, x = 0, y = 0, z = 0, parent = scene) => {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshLambertMaterial({ color: c }));
+  m.position.set(x, y, z); parent.add(m); return m;
+};
+
+/* ===== entities/Room.js ===== */
+function buildRoom() {
+  let s = save.seed;
+  const rand = () => (s = (s * 48271) % 2147483647) / 2147483647;
+  grid = []; walls = new Map();
+  box(W, .2, H, 0x3d374a, W / 2, -.1, H / 2);
+  for (let z = 0; z < H; z++) for (let x = 0; x < W; x++) {
+    let t = (!x || !z || x === W - 1 || z === H - 1) ? 1 : 0;
+    if (!t && (x > 6 || z > 6)) {
+      if (z === 10 && x > 6 && x < 12) t = 1;           // couverture fixe
+      else if (x === 17 && z > 6 && z < 13) t = 2;      // cloison destructible
+      else if (rand() < .045) t = rand() < .5 ? 1 : 2;
+    }
+    grid[z * W + x] = t;
+    if (t) {
+      const m = box(1, 3, 1, t === 2 ? 0x9b6c45 : (x + z) % 2 ? 0x6c6784 : 0x625d79, x + .5, 1.5, z + .5);
+      m.updateMatrixWorld(); walls.set(z * W + x, m);
+    }
+  }
+}
+const cellAt = (x, z) => (x < 0 || z < 0 || x >= W || z >= H) ? 1 : grid[Math.floor(z) * W + Math.floor(x)];
+const blocked = (x, z, r) => cellAt(x - r, z - r) || cellAt(x + r, z - r) || cellAt(x - r, z + r) || cellAt(x + r, z + r);
+function move(a, dx, dz) {
+  const p = a.mesh.position, r = a.radius;
+  if (!blocked(p.x + dx, p.z, r)) p.x += dx;
+  if (!blocked(p.x, p.z + dz, r)) p.z += dz;
+}
+function breakWall(x, z) {
+  if (cellAt(x, z) !== 2) return;
+  const k = Math.floor(z) * W + Math.floor(x);
+  grid[k] = 0; scene.remove(walls.get(k)); walls.delete(k);
+}
+const ray = new THREE.Raycaster();
+function rayWall(from, to) {                // premier mur entre deux points 3D
+  const d = to.clone().sub(from), len = d.length();
+  ray.set(from, d.normalize()); ray.far = len;
+  return ray.intersectObjects([...walls.values()], false)[0];
+}
+const sees = (a, b) => !rayWall(V(a.x, 1.2, a.z), V(b.x, 1.2, b.z));
+
+/* ===== systems/pathfinding.js : A* 8 directions, sans couper les coins ===== */
+function findPath(from, to) {
+  const id = p => Math.floor(p.z) * W + Math.floor(p.x);
+  const start = id(from), goal = id(to);
+  if (grid[goal]) return [];
+  const h = k => Math.hypot(k % W - goal % W, (k / W | 0) - (goal / W | 0));
+  const open = new Set([start]), g = new Map([[start, 0]]), f = new Map([[start, h(start)]]), came = new Map();
+  while (open.size) {
+    let cur, best = Infinity;
+    for (const k of open) if (f.get(k) < best) { best = f.get(k); cur = k; }
+    if (cur === goal) {
+      const path = [];
+      for (let k = cur; k !== start; k = came.get(k)) path.unshift(V(k % W + .5, 0, (k / W | 0) + .5));
+      return path;
+    }
+    open.delete(cur);
+    for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
+      const n = cur + dz * W + dx;
+      if ((!dx && !dz) || grid[n] !== 0 || (dx && dz && (grid[cur + dx] || grid[cur + dz * W]))) continue;
+      const cost = g.get(cur) + (dx && dz ? 1.414 : 1);
+      if (cost < (g.get(n) ?? Infinity)) { came.set(n, cur); g.set(n, cost); f.set(n, cost + h(n)); open.add(n); }
+    }
+  }
+  return [];
+}
+
+/* ===== entities/Actor, Player, Enemy ===== */
+class Actor {
+  constructor(x, z, hp, color, size) {
+    this.hp = this.max = hp; this.radius = Math.min(.45, .32 * size); this.size = size;
+    this.mesh = new THREE.Group(); this.mesh.position.set(x, 0, z); scene.add(this.mesh);
+    this.body = box(.7 * size, 1.1 * size, .5 * size, color, 0, .65 * size, 0, this.mesh);
+    box(.42 * size, .42 * size, .42 * size, color, 0, 1.45 * size, 0, this.mesh);
+    box(.3 * size, .08, .05, 0xffffff, 0, 1.5 * size, .23 * size, this.mesh);   // regard
+    this.cd = 0; this.flash = 0;
+  }
+  get pos() { return this.mesh.position; }
+  look(x, z) { this.mesh.rotation.y = Math.atan2(x - this.pos.x, z - this.pos.z); }
+  hurt(n) {
+    this.hp = Math.max(0, this.hp - n); this.flash = .1;
+    if (!this.hp) scene.remove(this.mesh, this.bar);
+  }
+  tick(dt) { this.cd -= dt; this.flash -= dt; this.body.material.emissive.setHex(this.flash > 0 ? 0x888888 : 0); }
+}
+
+class Enemy extends Actor {
+  constructor(type, x, z, mult, slot) {
+    const [hp, speed, dmg, range, cool, wind, size, color] = TYPES[type];
+    super(x, z, hp * mult, color, size);
+    Object.assign(this, { type, speed, dmg: dmg * mult, range, cool, windT: wind, slot,
+      state: "Idle", t: Math.random(), path: [], repath: 0, goal: null, fled: false });
+    this.bleed = 0; this.bleedTick = 0;
+    this.bar = new THREE.Sprite(new THREE.SpriteMaterial({ color: 0xff5a4a })); scene.add(this.bar);
+    this.ring = new THREE.Mesh(new THREE.RingGeometry(.8, 1, 24), new THREE.MeshBasicMaterial({ color: 0xff5a4a, side: 2 }));
+    this.ring.rotation.x = -Math.PI / 2; this.ring.position.y = .03; this.mesh.add(this.ring);
+  }
+  set(state, t = 0) { this.state = state; this.t = t; this.goal = null; this.path = []; this.repath = 0; }
+
+  alert() {                                  // partage de cible + appel à l'aide (rayon 12)
+    squad.last = player.pos.clone(); squad.age = 0;
+    for (const e of enemies)
+      if (e.hp > 0 && (e.state === "Idle" || e.state === "Patrol") && flat(e.pos, this.pos) < 12) e.set("Chase");
+  }
+  freeCell(score) {                          // meilleure case libre autour de soi
+    let best = null, top = -Infinity;
+    for (let i = 0; i < 24; i++) {
+      const c = V(this.pos.x + (Math.random() - .5) * 12, 0, this.pos.z + (Math.random() - .5) * 12);
+      if (blocked(c.x, c.z, this.radius)) continue;
+      const s = score(c); if (s > top) { top = s; best = c; }
+    }
+    return best;
+  }
+  goTo(target, dt, factor = 1) {
+    this.repath -= dt;
+    if (this.repath <= 0) { this.path = findPath(this.pos, target); this.repath = .4 + Math.random() * .2; }
+    while (this.path.length && flat(this.pos, this.path[0]) < .35) this.path.shift();
+    const next = this.path[0] || target, d = flat(this.pos, next);
+    if (d < .1) return;
+    const step = Math.min(d, this.speed * factor * dt);
+    move(this, (next.x - this.pos.x) / d * step, (next.z - this.pos.z) / d * step);
+    this.look(next.x, next.z);
+  }
+  separate(dt) {                             // évitement entre ennemis
+    for (const o of enemies) {
+      if (o === this || o.hp <= 0) continue;
+      const d = flat(this.pos, o.pos), min = this.radius + o.radius + .25;
+      if (d < min) {
+        const k = (min - d) * 5 * dt / (d || 1);
+        move(this, (this.pos.x - o.pos.x) * k || .01, (this.pos.z - o.pos.z) * k);
+      }
+    }
+  }
+  strike() {
+    if (this.type === "ranged") {
+      const dir = player.pos.clone().sub(this.pos).setY(0).normalize();
+      const m = box(.22, .22, .5, 0xd29bff, this.pos.x, 1, this.pos.z);
+      m.lookAt(player.pos.x, 1, player.pos.z);
+      effects.push({ m, dir, speed: 11, life: 1.4, shot: this.dmg });
+    } else if (flat(this.pos, player.pos) < this.range + .4 && player.dash <= 0) player.hurt(this.dmg);
+  }
+  update(dt) {
+    this.tick(dt);
+    if (this.bleed > 0) {
+      this.bleed -= dt; this.bleedTick -= dt;
+      if (this.bleedTick <= 0) { this.bleedTick = .5; damage(this, 4); if (!this.hp) return; }
+    }
+    const p = player.pos, d = flat(this.pos, p), seen = d < 11 && sees(this.pos, p);
+    const calm = this.state === "Idle" || this.state === "Patrol";
+    if (seen) { squad.last = p.clone(); squad.age = 0; if (calm) this.alert(); }
+    this.t -= dt;
+
+    if (!this.fled && this.hp < this.max * .3 && (this.type === "ranged" || this.type === "fast")) {
+      this.fled = true; this.set("Fuite", 2.5);
+    }
+    switch (this.state) {
+      case "Idle": if (this.t <= 0) this.set("Patrol", 4); break;
+      case "Patrol":
+        this.goal ||= this.freeCell(() => Math.random());
+        if (this.goal) this.goTo(this.goal, dt, .4);
+        if (this.t <= 0) this.set("Idle", 1.5);
+        break;
+      case "Chase": {
+        if (squad.age > 6) { this.set("Idle", 1); break; }
+        const inRange = d < this.range && seen;
+        if (inRange && this.cd <= 0) { this.set("Attack", this.windT); break; }
+        if (this.type === "ranged") { if (!inRange) this.goTo(squad.last, dt); else this.look(p.x, p.z); break; }
+        let target = seen ? p : squad.last;
+        if (seen && d > 3) {                  // flanquement : chacun vise un angle différent
+          const a = this.slot * Math.PI * 2 / CAP;
+          const side = V(p.x + Math.cos(a) * 2.2, 0, p.z + Math.sin(a) * 2.2);
+          if (!blocked(side.x, side.z, this.radius)) target = side;
+        }
+        if (!inRange) this.goTo(target, dt); else this.look(p.x, p.z);
+        break;
+      }
+      case "Attack":
+        if (this.type !== "boss") this.look(p.x, p.z);
+        if (this.t <= 0) {
+          this.strike(); this.cd = this.cool;
+          this.set(this.type === "ranged" ? "Cover" : "Chase", this.cool);
+        }
+        break;
+      case "Cover":                           // se cacher pendant la recharge
+        this.goal ||= this.freeCell(c => (sees(c, p) ? 0 : 20) - flat(c, this.pos));
+        if (this.goal) this.goTo(this.goal, dt);
+        if (this.t <= 0) this.set("Chase");
+        break;
+      case "Fuite":
+        this.goal ||= squad.rally || this.freeCell(c => flat(c, p));
+        if (this.goal) this.goTo(this.goal, dt, 1.15);
+        if (this.t <= 0) this.set("Chase");
+        break;
+    }
+    this.separate(dt);
+    this.ring.visible = this.state === "Attack";
+    this.ring.scale.setScalar(this.type === "ranged" ? .7 : this.range / this.size);
+    this.bar.position.set(this.pos.x, 1.95 * this.size, this.pos.z);
+    this.bar.scale.set(this.size * this.hp / this.max, .09, 1);
+  }
+}
+
+/* ===== systems/spawner.js ===== */
+function spawnGroup(level) {
+  const [mult, list] = DIFF[level];
+  const spots = [[20, 16], [14, 17], [21, 5], [10, 15], [22, 11], [13, 5]];
+  return list.split(" ").slice(0, CAP).map((type, i) => {
+    const [x, z] = spots[i];
+    for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {   // dégage le point d'apparition
+      const k = (z + dz) * W + x + dx;
+      if (grid[k]) { breakWall(x + dx, z + dz); if (grid[k] && walls.has(k) && x + dx < W - 1 && z + dz < H - 1) { scene.remove(walls.get(k)); walls.delete(k); grid[k] = 0; } }
+    }
+    return new Enemy(type, x + .5, z + .5, mult, i);
+  });
+}
+function damage(e, n) {
+  const dealt = Math.min(n, e.hp);
+  e.hurt(n); e.alert();
+  player.stamina = Math.min(100, player.stamina + dealt * .25);
+  const alive = enemies.filter(o => o.hp > 0);
+  const ratio = alive.reduce((s, o) => s + o.hp, 0) / enemies.reduce((s, o) => s + o.max, 0);
+  if (!squad.rally && alive.length > 1 && ratio < .35) {      // repli en groupe, une seule fois
+    squad.rally = alive[0].freeCell(c => flat(c, player.pos));
+    alive.filter(o => o.type !== "boss" && o.type !== "tank").forEach(o => o.set("Fuite", 2.5));
+  }
+}
+
+/* ===== scenes/Game ===== */
+const $ = id => document.getElementById(id);
+const cam = { yaw: Math.PI * 1.25, pitch: .45, dist: 7 };
+const keys = {}, act = {}, joy = { x: 0, y: 0 };
+function start() {
+  scene = new THREE.Scene(); scene.background = new THREE.Color(0x12101a);
+  scene.fog = new THREE.Fog(0x12101a, 18, 40);
+  scene.add(new THREE.HemisphereLight(0xfff2dd, 0x333055, 2.6));
+  buildRoom(); effects = []; over = false;
+  squad = { last: null, age: 99, rally: null };
+  player = new Actor(5, 5, 120, 0x3f8fc4, 1);
+  Object.assign(player, { stamina: 100, dash: 0, dashCd: 0, dir: V(), swing: 0 });
+  player.sword = box(.09, .09, 1.3, 0xe4eef7, .48, .85, .6, player.mesh);
+  enemies = spawnGroup(save.diff);
+  for (const k in act) delete act[k];
+  $("msg").textContent = "";
+}
+function slash(dt) {
+  const p = player.pos, a = player.mesh.rotation.y, face = V(Math.sin(a), 0, Math.cos(a));
+  if (act.attack && player.cd <= 0) {
+    player.cd = CFG.atkCd; player.swing = .16;
+    for (const e of enemies) {
+      const to = e.pos.clone().sub(p), d = to.length();
+      if (e.hp > 0 && d < CFG.atkRange + e.radius && to.normalize().dot(face) > .35 && sees(p, e.pos))
+        damage(e, 17 + Math.random() * 7 | 0);
+    }
+  }
+  if (act.power && player.stamina >= CFG.powerCost) {
+    player.stamina -= CFG.powerCost;
+    const m = new THREE.Mesh(new THREE.TorusGeometry(1.2, .12, 6, 20, Math.PI), new THREE.MeshBasicMaterial({ color: 0x7fe3ff }));
+    m.rotation.set(Math.PI / 2, 0, -a); m.position.set(p.x, 1, p.z); scene.add(m);
+    effects.push({ m, dir: face, speed: 14, life: 5 / 14, hit: new Set() });
+  }
+  player.swing -= dt;
+  player.sword.rotation.y = player.swing > 0 ? (player.swing / .16 - .5) * 2.6 : 0;
+}
+function updateEffects(dt) {
+  effects = effects.filter(f => {
+    f.life -= dt; f.m.position.addScaledVector(f.dir, f.speed * dt);
+    const p = f.m.position;
+    let dead = f.life <= 0;
+    if (f.hit) {                                             // Tranché Absolu : perçant
+      for (const o of [-1, 0, 1]) breakWall(p.x - f.dir.z * o, p.z + f.dir.x * o);
+      for (const e of enemies)
+        if (e.hp > 0 && !f.hit.has(e) && flat(p, e.pos) < 1.3 + e.radius) { f.hit.add(e); e.bleed = 3; damage(e, 30); }
+    } else if (flat(p, player.pos) < .5 && player.dash <= 0) { player.hurt(f.shot); dead = true; }
+    if (cellAt(p.x, p.z) === 1) dead = true;
+    if (cellAt(p.x, p.z) === 2 && !f.hit) dead = true;
+    if (dead) scene.remove(f.m);
+    return !dead;
+  });
+}
+let lastT = 0;
+renderer.setAnimationLoop(t => {
+  const dt = Math.min((t - lastT) / 1000, .05); lastT = t;
+  if (act.restart) start();
+  if (!over) {
+    squad.age += dt; player.tick(dt); player.dashCd -= dt;
+    const sx = joy.x + !!(keys.KeyD || keys.ArrowRight) - !!(keys.KeyA || keys.ArrowLeft);
+    const sy = joy.y + !!(keys.KeyS || keys.ArrowDown) - !!(keys.KeyW || keys.ArrowUp);
+    const s = Math.sin(cam.yaw), c = Math.cos(cam.yaw);
+    const dir = V(c * sx + s * sy, 0, -s * sx + c * sy);   // relatif à la caméra
+    const moving = dir.length() > .15; if (moving) dir.normalize();
+    const p = player.pos;
+    let target = null, near = 6;                           // verrouillage souple
+    for (const e of enemies) {
+      const d = flat(p, e.pos);
+      if (e.hp > 0 && d < near && sees(p, e.pos)) { near = d; target = e; }
+    }
+    if (target) player.look(target.pos.x, target.pos.z);
+    else if (moving) player.look(p.x + dir.x, p.z + dir.z);
+    if (act.dash && player.dashCd <= 0) {
+      player.dash = CFG.dashTime; player.dashCd = CFG.dashCd;
+      player.dir = moving ? dir.clone() : V(-s, 0, -c);
+    }
+    const v = player.dash > 0 ? player.dir : moving ? dir : null;
+    if (v) { const sp = (player.dash > 0 ? CFG.dash : CFG.speed) * dt; move(player, v.x * sp, v.z * sp); }
+    player.dash -= dt;
+    slash(dt);
+    act.dash = act.power = false;
+    enemies.forEach(e => e.hp > 0 && e.update(dt));
+    updateEffects(dt);
+    const fighting = enemies.some(e => e.hp > 0 && e.state !== "Idle" && e.state !== "Patrol");
+    player.stamina = Math.min(100, player.stamina + (fighting ? 8 : 22) * dt);
+    if (!player.hp || enemies.every(e => !e.hp)) {
+      over = true;
+      if (player.hp) { save.wins++; persist(); }
+      $("msg").textContent = (player.hp ? "Victoire" : "Vous êtes tombé") + "\nR ou « Rejouer »";
+      document.exitPointerLock?.();
+    }
+  }
+  /* CameraController : bras à ressort avec collision par raycast */
+  const head = V(player.pos.x, 1.7, player.pos.z), cp = Math.cos(cam.pitch);
+  const want = V(Math.sin(cam.yaw) * cp, Math.sin(cam.pitch), Math.cos(cam.yaw) * cp).multiplyScalar(cam.dist).add(head);
+  const hit = rayWall(head, want);
+  if (hit) want.copy(head).lerp(want, Math.max(.05, (hit.distance - .3) / cam.dist));
+  if (hit) camera.position.copy(want); else camera.position.lerp(want, 1 - Math.exp(-18 * dt));
+  camera.lookAt(head);
+  renderer.render(scene, camera);
+  $("hp").style.width = player.hp / 1.2 + "%"; $("st").style.width = player.stamina + "%";
+  $("info").textContent = `Dash ${player.dashCd > 0 ? player.dashCd.toFixed(1) + " s" : "prêt"} · Tranché ${player.stamina >= 35 ? "prêt" : "vide"}\nVictoires ${save.wins}\n` +
+    enemies.filter(e => e.hp > 0).map(e => `${e.type} : ${e.state}`).join("\n");
+});
+
+/* ===== systems/input.js ===== */
+const canvas = renderer.domElement;
+const rotate = (dx, dy) => { cam.yaw -= dx * .005; cam.pitch = Math.max(.1, Math.min(1.25, cam.pitch + dy * .004)); };
+const zoom = d => cam.dist = Math.max(3, Math.min(12, cam.dist + d));
+$("diff").value = save.diff;
+$("diff").onchange = e => { save.diff = +e.target.value; persist(); e.target.blur(); start(); };
+addEventListener("keydown", e => {
+  keys[e.code] = true; $("touch").style.display = "none";
+  if (e.code === "Space") { e.preventDefault(); if (!e.repeat) act.dash = true; }
+  if (e.code === "KeyR") act.restart = true;
+});
+addEventListener("keyup", e => keys[e.code] = false);
+addEventListener("blur", () => { for (const k in keys) keys[k] = false; act.attack = false; });
+addEventListener("contextmenu", e => e.preventDefault());
+addEventListener("wheel", e => zoom(Math.sign(e.deltaY) * .8));
+const fingers = new Map();
+canvas.addEventListener("pointerdown", e => {
+  canvas.setPointerCapture(e.pointerId);
+  if (e.pointerType === "touch") { $("touch").style.display = "block"; fingers.set(e.pointerId, e); return; }
+  if (e.button === 0) act.attack = true;
+  if (e.button === 2) act.power = true;
+  if (!document.pointerLockElement) try { canvas.requestPointerLock()?.catch?.(() => {}); } catch {}
+});
+canvas.addEventListener("pointermove", e => {
+  if (e.pointerType !== "touch") {          // sans capture de souris : glisser pour tourner
+    if (document.pointerLockElement || e.buttons) rotate(e.movementX, e.movementY);
+    return;
+  }
+  const old = fingers.get(e.pointerId); if (!old) return;
+  const other = [...fingers.values()].find(f => f.pointerId !== e.pointerId);
+  if (other) zoom((Math.hypot(old.clientX - other.clientX, old.clientY - other.clientY) - Math.hypot(e.clientX - other.clientX, e.clientY - other.clientY)) * .03);
+  else rotate((e.clientX - old.clientX) * 1.6, e.clientY - old.clientY);
+  fingers.set(e.pointerId, e);
+});
+const release = e => { fingers.delete(e.pointerId); if (e.pointerType !== "touch") act.attack = false; };
+addEventListener("pointerup", release); addEventListener("pointercancel", release);
+let origin;
+$("joy").onpointerdown = e => { origin = e; e.target.setPointerCapture(e.pointerId); };
+$("joy").onpointermove = e => {
+  if (!origin || e.pointerId !== origin.pointerId) return;
+  const x = (e.clientX - origin.clientX) / 45, y = (e.clientY - origin.clientY) / 45, l = Math.max(1, Math.hypot(x, y));
+  joy.x = x / l; joy.y = y / l;
+};
+$("joy").onpointerup = $("joy").onpointercancel = e => { if (e.pointerId === origin?.pointerId) { origin = null; joy.x = joy.y = 0; } };
+document.querySelectorAll("button").forEach(b => {
+  const a = b.dataset.a;
+  b.onpointerdown = () => act[a] = true;
+  b.onpointerup = b.onpointercancel = () => { if (a === "attack") act.attack = false; };
+});
+if (matchMedia("(pointer:coarse)").matches) $("touch").style.display = "block";
+start();
+</script>
+</body>
+</html>
